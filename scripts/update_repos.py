@@ -219,15 +219,9 @@ def render_project(repo: dict, featured: bool) -> str:
         f'<article class="{card_class}">',
         '  <div class="card-head">',
         f'    <h3><a href="{escape(repo["html_url"], quote=True)}">{escape(repo["name"])}</a></h3>',
-    ]
-
-    if page_url(repo):
-        lines.append('    <span class="badge badge-live">Live site</span>')
-
-    lines.extend([
         '  </div>',
         f'  <p class="desc">{description(repo)}</p>',
-    ])
+    ]
 
     meta = [item for item in (meta_item(repo),) if item]
     if featured:
@@ -268,16 +262,11 @@ def render_contribution(
     featured: bool,
 ) -> str:
     card_class = "card card-featured" if featured else "card"
-    badge = (
-        '    <span class="badge badge-live">Pinned</span>'
-        if featured
-        else '    <span class="badge">Contributed</span>'
-    )
     lines = [
         f'<article class="{card_class}">',
         '  <div class="card-head">',
         f'    <h3><a href="{escape(repo["html_url"], quote=True)}">{escape(repo["name"])}</a></h3>',
-        badge,
+        '    <span class="badge">Contributed</span>',
         '  </div>',
         f'  <p class="desc">{description(repo)}</p>',
     ]
