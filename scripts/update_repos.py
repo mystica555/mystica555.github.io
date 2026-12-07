@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 USER = "mystica555"
 SITE_REPO = f"{USER}.github.io"
 PINNED = ("TVPowerSync",)
+PINNED_CONTRIBUTIONS = ("leo-editor/leo-editor",)
 FEATURED_EXTRAS = {"TVPowerSync": ("KDE Plasma 6",)}
 API = "https://api.github.com"
 INDEX = Path(__file__).resolve().parent.parent / "index.html"
@@ -39,6 +40,7 @@ LANG_COLORS = {
 DEFAULT_LANG_COLOR = "#8b949e"
 
 _PARENT_CACHE: dict[str, dict] = {}
+_REPO_CACHE: dict[str, dict] = {}
 
 
 def api_get(path: str):
@@ -75,6 +77,68 @@ def fetch_repos() -> list[dict]:
         page += 1
 
 
+def fetch_repo(full_name: str) -> dict:
+    key = full_name.lower()
+    if key in _REPO_CACHE:
+        return _REPO_CACHE[key]
+
+    repo = api_get(f"/repos/{quote(full_name, safe='/')}")
+    if not isinstance(repo, dict):
+        raise SystemExit(f"Unexpected API response for repo {full_name}")
+
+    _REPO_CACHE[key] = repo
+    return repo
+
+
+def fetch_contributed_prs() -> dict[str, dict]:
+    """Return PR summary stats keyed by lowercase upstream full_name."""
+    query = quote(f"author:{USER} type:pr is:public", safe="")
+    contributions: dict[str, dict] = {}
+    page = 1
+    while page <= 10:
+        payload = api_get(
+            f"/search/issues?q={query}&sort=updated&order=desc&per_page=100&page={page}"
+        )
+        items = payload.get("items") if isinstance(payload, dict) else None
+        if not isinstance(items, list):
+            raise SystemExit(f"Unexpected search API response for page {page}")
+
+        for item in items:
+            repo_url = item.get("repository_url") or ""
+            prefix = f"{API}/repos/"
+            if not repo_url.startswith(prefix):
+                continue
+            full_name = repo_url[len(prefix):]
+            if full_name.lower().startswith(f"{USER.lower()}/"):
+                continue
+
+            key = full_name.lower()
+            entry = contributions.setdefault(
+                key,
+                {
+                    "full_name": full_name,
+                    "total": 0,
+                    "open": 0,
+                    "merged": 0,
+                    "latest": "",
+                },
+            )
+            entry["total"] += 1
+            if item.get("state") == "open":
+                entry["open"] += 1
+            if (item.get("pull_request") or {}).get("merged_at"):
+                entry["merged"] += 1
+            activity = item.get("updated_at") or item.get("created_at") or ""
+            if activity > entry["latest"]:
+                entry["latest"] = activity
+
+        if len(items) < 100:
+            break
+        page += 1
+
+    return contributions
+
+
 def fork_parent(repo: dict) -> dict:
     """Return the upstream repo object, fetching it if the list response omitted it."""
     full_name = repo["full_name"]
@@ -85,6 +149,9 @@ def fork_parent(repo: dict) -> dict:
     if not parent.get("full_name"):
         detail = api_get(f"/repos/{quote(full_name, safe='/')}")
         parent = detail.get("parent") or {}
+
+    if parent.get("full_name"):
+        _REPO_CACHE.setdefault(parent["full_name"].lower(), parent)
 
     _PARENT_CACHE[full_name] = parent
     return parent
@@ -177,6 +244,86 @@ def render_project(repo: dict, featured: bool) -> str:
     return "\n".join(lines)
 
 
+def pr_summary(stats: dict | None) -> str | None:
+    if not stats or not stats.get("total"):
+        return None
+
+    merged = stats.get("merged", 0)
+    open_count = stats.get("open", 0)
+    total = stats["total"]
+
+    if merged and open_count:
+        return f"{merged} merged, {open_count} open PRs"
+    if merged:
+        return f"{merged} merged {'PR' if merged == 1 else 'PRs'}"
+    if open_count:
+        return f"{open_count} open {'PR' if open_count == 1 else 'PRs'}"
+    return f"{total} {'PR' if total == 1 else 'PRs'}"
+
+
+def render_contribution(
+    repo: dict,
+    stats: dict | None,
+    fork_repo: dict | None,
+    featured: bool,
+) -> str:
+    card_class = "card card-featured" if featured else "card"
+    badge = (
+        '    <span class="badge badge-live">Pinned</span>'
+        if featured
+        else '    <span class="badge">Contributed</span>'
+    )
+    lines = [
+        f'<article class="{card_class}">',
+        '  <div class="card-head">',
+        f'    <h3><a href="{escape(repo["html_url"], quote=True)}">{escape(repo["name"])}</a></h3>',
+        badge,
+        '  </div>',
+        f'  <p class="desc">{description(repo)}</p>',
+    ]
+
+    meta = [item for item in (meta_item(repo),) if item]
+    meta.append(f'<li>{escape(repo["full_name"])}</li>')
+    summary = pr_summary(stats)
+    if summary:
+        meta.append(f'<li>{escape(summary)}</li>')
+
+    lines.append('  <ul class="meta">')
+    lines.extend(f'    {item}' for item in meta)
+    lines.append('  </ul>')
+
+    actions: list[str] = []
+    if stats and stats.get("total"):
+        pr_query = quote(f"is:pr author:{USER}", safe="")
+        prs_url = f'{repo["html_url"]}/pulls?q={pr_query}'
+        actions.append(
+            f'<a class="btn btn-primary" href="{escape(prs_url, quote=True)}">'
+            f'My PRs <span aria-hidden="true">&#8599;</span></a>'
+        )
+    else:
+        actions.append(
+            f'<a class="btn btn-primary" href="{escape(repo["html_url"], quote=True)}">'
+            f'Upstream <span aria-hidden="true">&#8599;</span></a>'
+        )
+
+    if fork_repo:
+        actions.append(
+            f'<a class="btn" href="{escape(fork_repo["html_url"], quote=True)}">'
+            f'My fork <span aria-hidden="true">&#8599;</span></a>'
+        )
+    elif stats and stats.get("total"):
+        actions.append(
+            f'<a class="btn" href="{escape(repo["html_url"], quote=True)}">'
+            f'Upstream <span aria-hidden="true">&#8599;</span></a>'
+        )
+
+    lines.append('  <div class="actions">')
+    lines.extend(f'    {link}' for link in actions)
+    lines.append('  </div>')
+    lines.append('</article>')
+    return "\n".join(lines)
+
+
 def render_fork(repo: dict) -> str:
     parent = fork_parent(repo)
     lines = [
@@ -189,7 +336,7 @@ def render_fork(repo: dict) -> str:
         '  <div class="card-foot">',
     ]
 
-    language = repo.get("language")
+    language = repo.get("language") or parent.get("language")
     if language:
         lines.append(
             f'    <span class="lang"><span class="lang-dot" style="--dot: {lang_color(language)}" '
@@ -231,7 +378,7 @@ def indent_cards(cards: list[str]) -> str:
 
 def main() -> None:
     original = INDEX.read_text(encoding="utf-8")
-    for marker in ("projects", "forks", "repo-count"):
+    for marker in ("projects", "contributions", "forks", "repo-count"):
         if f"<!-- {marker}:start -->" not in original:
             raise SystemExit(f"Missing {marker}:start marker in {INDEX}")
 
@@ -239,6 +386,12 @@ def main() -> None:
     visible = [repo for repo in repos if repo["name"] != SITE_REPO]
     own = [repo for repo in visible if not repo.get("fork")]
     forks = [repo for repo in visible if repo.get("fork")]
+
+    fork_by_parent: dict[str, dict] = {}
+    for repo in forks:
+        parent = fork_parent(repo)
+        if parent.get("full_name"):
+            fork_by_parent[parent["full_name"].lower()] = repo
 
     by_name = {repo["name"]: repo for repo in own}
     pinned = [by_name[name] for name in PINNED if name in by_name]
@@ -248,16 +401,52 @@ def main() -> None:
     remaining.sort(key=lambda repo: repo["name"].lower())
     remaining.sort(key=lambda repo: repo.get("pushed_at") or "", reverse=True)
 
+    pr_stats = fetch_contributed_prs()
+    pinned_contrib_keys = [name.lower() for name in PINNED_CONTRIBUTIONS]
+    pinned_contrib_set = set(pinned_contrib_keys)
+
+    ordered_contrib_keys = list(pinned_contrib_keys)
+    remaining_contribs = [
+        key for key in pr_stats if key not in pinned_contrib_set
+    ]
+    remaining_contribs.sort(key=lambda key: pr_stats[key]["full_name"].lower())
+    remaining_contribs.sort(key=lambda key: pr_stats[key]["latest"], reverse=True)
+    ordered_contrib_keys.extend(remaining_contribs)
+
+    contributed_keys = set(ordered_contrib_keys)
+    contribution_cards: list[str] = []
+    for key in ordered_contrib_keys:
+        full_name = (
+            pr_stats[key]["full_name"]
+            if key in pr_stats
+            else next(name for name in PINNED_CONTRIBUTIONS if name.lower() == key)
+        )
+        upstream = fetch_repo(full_name)
+        contribution_cards.append(
+            render_contribution(
+                upstream,
+                stats=pr_stats.get(key),
+                fork_repo=fork_by_parent.get(key),
+                featured=key in pinned_contrib_set,
+            )
+        )
+
     project_cards = [
         render_project(repo, featured=repo["name"] in pinned_names)
         for repo in pinned + remaining
     ]
+    other_forks = [
+        repo
+        for repo in forks
+        if (fork_parent(repo).get("full_name") or "").lower() not in contributed_keys
+    ]
     fork_cards = [
         render_fork(repo)
-        for repo in sorted(forks, key=lambda repo: repo["name"].lower())
+        for repo in sorted(other_forks, key=lambda repo: repo["name"].lower())
     ]
 
     updated = replace_block(original, "projects", indent_cards(project_cards))
+    updated = replace_block(updated, "contributions", indent_cards(contribution_cards))
     updated = replace_block(updated, "forks", indent_cards(fork_cards))
     updated, count = re.subn(
         r"(<!-- repo-count:start -->).*?(<!-- repo-count:end -->)",
@@ -275,6 +464,7 @@ def main() -> None:
     INDEX.write_text(updated, encoding="utf-8")
     print(
         f"Updated index.html: {len(project_cards)} projects, "
+        f"{len(contribution_cards)} contributed, "
         f"{len(fork_cards)} forks, {len(repos)} public repositories."
     )
 
