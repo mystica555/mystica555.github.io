@@ -14,4 +14,4 @@ To refresh them locally:
 GITHUB_TOKEN=$(gh auth token) python3 scripts/update_repos.py
 ```
 
-TVPowerSync is pinned as the featured project via `PINNED`, and `leo-editor/leo-editor` is pinned at the top of the Contributed to grid via `PINNED_CONTRIBUTIONS` at the top of the script. Add repositories to either tuple to keep them at the front of their section.
+TVPowerSync is pinned as the featured project via `PINNED`, and `leo-editor/leo-editor` is pinned at the top of the Projects I have changed grid via `PINNED_CONTRIBUTIONS` at the top of the script. Add repositories to either tuple to keep them at the front of their section.

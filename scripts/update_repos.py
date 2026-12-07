@@ -13,6 +13,7 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 USER = "mystica555"
+AUTHOR_NAMES = frozenset({"mike hodson", USER.lower()})
 SITE_REPO = f"{USER}.github.io"
 PINNED = ("TVPowerSync",)
 PINNED_CONTRIBUTIONS = ("leo-editor/leo-editor",)
@@ -139,6 +140,56 @@ def fetch_contributed_prs() -> dict[str, dict]:
     return contributions
 
 
+def commit_is_by_user(commit: dict) -> bool:
+    for role in ("author", "committer"):
+        login = ((commit.get(role) or {}).get("login") or "").lower()
+        if login == USER.lower():
+            return True
+    raw = commit.get("commit") or {}
+    for role in ("author", "committer"):
+        name = ((raw.get(role) or {}).get("name") or "").strip().lower()
+        if name in AUTHOR_NAMES:
+            return True
+    return False
+
+
+def fork_user_branches(repo: dict, parent: dict) -> list[str]:
+    """Return branch names on a fork whose tip commit was authored by USER."""
+    if not parent.get("full_name"):
+        return []
+    pushed_at = repo.get("pushed_at") or ""
+    created_at = repo.get("created_at") or ""
+    if not pushed_at or pushed_at <= created_at:
+        return []
+
+    fork_full = repo["full_name"]
+    parent_full = parent["full_name"]
+    fork_branches = api_get(f"/repos/{quote(fork_full, safe='/')}/branches?per_page=100")
+    parent_branches = api_get(f"/repos/{quote(parent_full, safe='/')}/branches?per_page=100")
+    if not isinstance(fork_branches, list) or not isinstance(parent_branches, list):
+        return []
+
+    parent_shas = {b["name"]: b["commit"]["sha"] for b in parent_branches}
+    default_branch = repo.get("default_branch") or ""
+
+    candidates: list[tuple[str, str]] = []
+    for branch in fork_branches:
+        name = branch["name"]
+        sha = branch["commit"]["sha"]
+        if name not in parent_shas:
+            candidates.append((name, sha))
+        elif name == default_branch and parent_shas.get(name) != sha:
+            candidates.append((name, sha))
+
+    changed: list[str] = []
+    for name, sha in candidates[:25]:
+        commit = api_get(f"/repos/{quote(fork_full, safe='/')}/commits/{quote(sha, safe='')}")
+        if isinstance(commit, dict) and commit_is_by_user(commit):
+            changed.append(name)
+
+    return changed
+
+
 def fork_parent(repo: dict) -> dict:
     """Return the upstream repo object, fetching it if the list response omitted it."""
     full_name = repo["full_name"]
@@ -259,6 +310,7 @@ def render_contribution(
     repo: dict,
     stats: dict | None,
     fork_repo: dict | None,
+    changed_branches: list[str],
     featured: bool,
 ) -> str:
     card_class = "card card-featured" if featured else "card"
@@ -266,7 +318,6 @@ def render_contribution(
         f'<article class="{card_class}">',
         '  <div class="card-head">',
         f'    <h3><a href="{escape(repo["html_url"], quote=True)}">{escape(repo["name"])}</a></h3>',
-        '    <span class="badge">Contributed</span>',
         '  </div>',
         f'  <p class="desc">{description(repo)}</p>',
     ]
@@ -276,6 +327,13 @@ def render_contribution(
     summary = pr_summary(stats)
     if summary:
         meta.append(f'<li>{escape(summary)}</li>')
+    elif changed_branches:
+        branch_label = (
+            changed_branches[0]
+            if len(changed_branches) == 1
+            else f"{len(changed_branches)} branches"
+        )
+        meta.append(f'<li>{escape(branch_label)}</li>')
 
     lines.append('  <ul class="meta">')
     lines.extend(f'    {item}' for item in meta)
@@ -289,20 +347,28 @@ def render_contribution(
             f'<a class="btn btn-primary" href="{escape(prs_url, quote=True)}">'
             f'My PRs <span aria-hidden="true">&#8599;</span></a>'
         )
+        if fork_repo:
+            actions.append(
+                f'<a class="btn" href="{escape(fork_repo["html_url"], quote=True)}">'
+                f'My fork <span aria-hidden="true">&#8599;</span></a>'
+            )
+        else:
+            actions.append(
+                f'<a class="btn" href="{escape(repo["html_url"], quote=True)}">'
+                f'Upstream <span aria-hidden="true">&#8599;</span></a>'
+            )
+    elif fork_repo:
+        actions.append(
+            f'<a class="btn btn-primary" href="{escape(fork_repo["html_url"], quote=True)}">'
+            f'My fork <span aria-hidden="true">&#8599;</span></a>'
+        )
+        actions.append(
+            f'<a class="btn" href="{escape(repo["html_url"], quote=True)}">'
+            f'Upstream <span aria-hidden="true">&#8599;</span></a>'
+        )
     else:
         actions.append(
             f'<a class="btn btn-primary" href="{escape(repo["html_url"], quote=True)}">'
-            f'Upstream <span aria-hidden="true">&#8599;</span></a>'
-        )
-
-    if fork_repo:
-        actions.append(
-            f'<a class="btn" href="{escape(fork_repo["html_url"], quote=True)}">'
-            f'My fork <span aria-hidden="true">&#8599;</span></a>'
-        )
-    elif stats and stats.get("total"):
-        actions.append(
-            f'<a class="btn" href="{escape(repo["html_url"], quote=True)}">'
             f'Upstream <span aria-hidden="true">&#8599;</span></a>'
         )
 
@@ -319,7 +385,6 @@ def render_fork(repo: dict) -> str:
         '<article class="card">',
         '  <div class="card-head">',
         f'    <h3><a href="{escape(repo["html_url"], quote=True)}">{escape(repo["name"])}</a></h3>',
-        '    <span class="badge">Fork</span>',
         '  </div>',
         f'  <p class="desc">{description(repo)}</p>',
         '  <div class="card-foot">',
@@ -377,10 +442,15 @@ def main() -> None:
     forks = [repo for repo in visible if repo.get("fork")]
 
     fork_by_parent: dict[str, dict] = {}
+    changed_fork_branches: dict[str, list[str]] = {}
     for repo in forks:
         parent = fork_parent(repo)
         if parent.get("full_name"):
-            fork_by_parent[parent["full_name"].lower()] = repo
+            parent_key = parent["full_name"].lower()
+            fork_by_parent[parent_key] = repo
+            branches = fork_user_branches(repo, parent)
+            if branches:
+                changed_fork_branches[parent_key] = branches
 
     by_name = {repo["name"]: repo for repo in own}
     pinned = [by_name[name] for name in PINNED if name in by_name]
@@ -394,28 +464,38 @@ def main() -> None:
     pinned_contrib_keys = [name.lower() for name in PINNED_CONTRIBUTIONS]
     pinned_contrib_set = set(pinned_contrib_keys)
 
+    discovered_contrib_keys = set(pr_stats) | set(changed_fork_branches)
+
+    def contrib_full_name(key: str) -> str:
+        if key in pr_stats:
+            return pr_stats[key]["full_name"]
+        if key in fork_by_parent:
+            return fork_parent(fork_by_parent[key])["full_name"]
+        return next(name for name in PINNED_CONTRIBUTIONS if name.lower() == key)
+
+    def contrib_activity(key: str) -> str:
+        pr_latest = (pr_stats.get(key) or {}).get("latest") or ""
+        fork_pushed = (fork_by_parent.get(key) or {}).get("pushed_at") or ""
+        return max(pr_latest, fork_pushed)
+
     ordered_contrib_keys = list(pinned_contrib_keys)
     remaining_contribs = [
-        key for key in pr_stats if key not in pinned_contrib_set
+        key for key in discovered_contrib_keys if key not in pinned_contrib_set
     ]
-    remaining_contribs.sort(key=lambda key: pr_stats[key]["full_name"].lower())
-    remaining_contribs.sort(key=lambda key: pr_stats[key]["latest"], reverse=True)
+    remaining_contribs.sort(key=lambda key: contrib_full_name(key).lower())
+    remaining_contribs.sort(key=contrib_activity, reverse=True)
     ordered_contrib_keys.extend(remaining_contribs)
 
     contributed_keys = set(ordered_contrib_keys)
     contribution_cards: list[str] = []
     for key in ordered_contrib_keys:
-        full_name = (
-            pr_stats[key]["full_name"]
-            if key in pr_stats
-            else next(name for name in PINNED_CONTRIBUTIONS if name.lower() == key)
-        )
-        upstream = fetch_repo(full_name)
+        upstream = fetch_repo(contrib_full_name(key))
         contribution_cards.append(
             render_contribution(
                 upstream,
                 stats=pr_stats.get(key),
                 fork_repo=fork_by_parent.get(key),
+                changed_branches=changed_fork_branches.get(key, []),
                 featured=key in pinned_contrib_set,
             )
         )
